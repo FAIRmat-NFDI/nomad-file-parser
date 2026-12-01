@@ -259,11 +259,24 @@ sample files live under `tests/`; avoid adding unnecessarily large production
 outputs. Issues and contributions are welcome in the
 [project repository](https://github.com/FAIRmat-NFDI/nomad-file-parser).
 
-## Publish a release
+### Release workflow
 
-See the [PyPI publishing guide](docs/howto/publish-to-pypi.md) for Trusted
-Publisher setup, package validation, and this package's place in the
-simulation-parser release cascade.
+Package versions come from Git tags through `setuptools-scm`; no manual version
+bump is needed.
+
+1. Ensure CI passes for the commit selected from `develop`.
+2. Run **Actions → Build and Publish Python Package → Run workflow** on the
+   candidate branch. This checks the package without uploading it.
+3. Create a GitHub release at the validated commit with an unused version tag
+   such as `v0.1.0`, or `v0.1.0rc1` for a release candidate.
+4. Publish the release and approve the `pypi` deployment if required. The
+   workflow checks and installs the built distributions before uploading them.
+5. Verify the files on [PyPI](https://pypi.org/project/nomad-file-parser/) and
+   install the exact published version in a fresh environment.
+
+GitHub prereleases also upload to real PyPI, so use a prerelease version in the
+tag. Publishing uses the repository's `pypi` environment and
+[PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/).
 
 ## Maintainer
 
