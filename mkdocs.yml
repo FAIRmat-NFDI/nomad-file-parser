@@ -10,6 +10,7 @@ nav:
   - How-to guides:
       - Parse text files: howto/text-parser.md
       - Parse with mapping annotations: howto/mapping-parser.md
+      - Publish to PyPI: howto/publish-to-pypi.md
   - Reference:
       - API: reference/api.md
       - Path syntax and semantics: reference/paths.md

@@ -259,6 +259,12 @@ sample files live under `tests/`; avoid adding unnecessarily large production
 outputs. Issues and contributions are welcome in the
 [project repository](https://github.com/FAIRmat-NFDI/nomad-file-parser).
 
+## Publish a release
+
+See the [PyPI publishing guide](docs/howto/publish-to-pypi.md) for Trusted
+Publisher setup, package validation, and this package's place in the
+simulation-parser release cascade.
+
 ## Maintainer
 
 Alvin Noe Ladines — [ladinesa@physik.hu-berlin.de](mailto:ladinesa@physik.hu-berlin.de)
