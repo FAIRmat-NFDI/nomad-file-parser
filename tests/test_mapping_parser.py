@@ -654,6 +654,70 @@ class TestMapper:
 
 class TestMappingParser:
     @pytest.mark.parametrize(
+        'override, remaining',
+        [
+            ({}, {'b', 'shared'}),
+            ({'remove': False}, {'a', 'b', 'shared'}),
+            ({'remove': True}, {'shared'}),
+            ({'remove': {'group': {'.second': True}}}, {'shared'}),
+            ({'remove': {'.group': False}}, {'a', 'b', 'shared'}),
+        ],
+    )
+    def test_field_remove(self, override, remaining):
+        mapper = BaseMapper.from_dict(
+            {
+                'mapper': [
+                    {
+                        'target': 'group',
+                        'remove': True,
+                        'mapper': [
+                            {'target': '.first', 'mapper': 'a'},
+                            {'target': '.second', 'mapper': 'b', 'remove': False},
+                            {'target': '.third', 'mapper': 'shared'},
+                            {'target': '.fourth', 'mapper': 'shared'},
+                        ],
+                    }
+                ],
+            }
+        )
+        source = ExampleParser(data={'a': 1, 'b': 2, 'shared': 3})
+        target = ExampleParser(data={})
+        source.convert(target, mapper, **override)
+        assert set(source.data) == remaining
+        assert target.data == {
+            'group': {'first': 1, 'second': 2, 'third': 3, 'fourth': 3}
+        }
+
+    @pytest.mark.parametrize(
+        'setting, override, raises',
+        [
+            (True, {}, True),
+            (True, {'debug': False}, False),
+            (True, {'debug': {'result': False}}, False),
+            (False, {'debug': True}, True),
+            (False, {'debug': {'.result': True}}, True),
+        ],
+    )
+    def test_field_debug_annotation(self, setting, override, raises):
+        class Result(ArchiveSection):
+            result = Quantity(type=int)
+            result.m_annotations[MAPPING_ANNOTATION_KEY] = dict(
+                mapping=MapperAnnotation(mapper=('slice', ['items']), debug=setting)
+            )
+
+        Result.m_def.m_annotations[MAPPING_ANNOTATION_KEY] = dict(
+            mapping=MapperAnnotation(mapper='@')
+        )
+        target = MetainfoParser(data_object=Result())
+        source = ExampleParser(data={'items': []})
+        if raises:
+            with pytest.raises(RuntimeError, match='Error evaluating slice'):
+                source.convert(target, **override)
+        else:
+            source.convert(target, **override)
+            assert target.data_object.result is None
+
+    @pytest.mark.parametrize(
         'file_inputs',
         [
             {'filepath': 'mainfile', 'data_object': object()},

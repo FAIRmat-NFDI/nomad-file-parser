@@ -1260,6 +1260,7 @@ class BaseMapper(BaseModel):
     )
     order: int = Field(None, description="""Execution order.""")
     remove: bool | None = Field(None, description="""Remove data from source.""")
+    debug: bool | None = Field(None, description="""Re-raise transformer errors.""")
     cache: bool | None = Field(None, description="""Store the result of the mapper.""")
     all_paths: list[str] = Field(
         [], description="""List of all unindexed abs. paths."""
@@ -1286,6 +1287,9 @@ class BaseMapper(BaseModel):
             Any: Extracted/transformed data.
         """
         return None
+
+    def _extraction_value(self, name: str, override: bool | dict | None) -> bool:
+        return override if isinstance(override, bool) else bool(getattr(self, name))
 
     def build_mapper_spec(self, update_mode: str | dict | None = None) -> _MapperSpec:
         """Compile the write settings for this target."""
@@ -1338,6 +1342,7 @@ class BaseMapper(BaseModel):
             path: Shorthand for mapper (alternative to 'mapper' key)
             function_name, function_args: Alternative to tuple format in mapper
             indices (list[int] | str): Which array elements to process
+            debug (bool): Re-raise transformer errors for this field
             remove (bool): Remove source data after reading
             cache (bool): Cache transformation results
             path_parser (str): Parser type ('jmespath' or 'jsonpath_ng')
@@ -1452,7 +1457,7 @@ class BaseMapper(BaseModel):
         else:
             logger.error('Unknown mapper type.')
 
-        for key in ['indices', 'remove', 'cache', 'update_mode', 'literal']:
+        for key in ['indices', 'remove', 'debug', 'cache', 'update_mode', 'literal']:
             if dct.get(key) is not None:
                 setattr(obj, key, dct.get(key))
         if paths.get('source'):
@@ -1617,7 +1622,7 @@ class Transformer(BaseMapper):
         Raises:
             RuntimeError: If transformation fails and debug=True in kwargs.
         """
-        remove: bool = kwargs.get('remove', self.remove)
+        remove = self._extraction_value('remove', kwargs.get('remove'))
         func = (
             getattr(parser, self.function_name, None)
             if self.function_name
@@ -1641,7 +1646,7 @@ class Transformer(BaseMapper):
                 'Error evaluating mapping function.',
                 function_name=self.function_name,
             )
-            if kwargs.get('debug'):
+            if self._extraction_value('debug', kwargs.get('debug')):
                 raise RuntimeError(f'Error evaluating {self.function_name}: {e}') from e
             return None
 
@@ -1727,77 +1732,45 @@ class Mapper(BaseMapper, validate_assignment=True):
     order: int = 0
     __cache: dict[str, Any] = {}
 
-    @model_validator(mode='before')
-    def set_attributes(cls, values: dict[str, Any]) -> dict[str, Any]:
-        """Pydantic validator to propagate all_paths and remove settings to sub-mappers.
-
-        Collects all reduced paths from all sub-mappers and propagates them to each
-        sub-mapper's all_paths attribute. This enables data removal optimization:
-        each Transformer can check if it's the last reference to a path before popping.
-
-        Also propagates the remove flag to all sub-mappers for consistent behavior.
-
-        Validation behavior:
-            - **Timing**: Runs BEFORE field assignment (mode='before')
-            - **Side effects**: Recursively modifies all sub-mappers' all_paths and remove attributes
-            - **Execution**: Traverses entire mapper tree to collect and distribute path information
-
-        Args:
-            values: Dictionary of field values being validated.
-
-        Returns:
-            dict[str, Any]: Modified values with all_paths populated.
-        """
-
-        def get_paths(mapper: BaseMapper) -> list[str]:
-            # Recursively collect all reduced_path strings from Transformer function_args
-            paths = []
-            if isinstance(mapper, Transformer):
-                # Leaf: extract reduced paths from all function arguments
-                paths.extend([p.reduced_path for p in mapper.function_args])
-            elif isinstance(mapper, Mapper):
-                # Composite: recursively collect from all sub-mappers
-                for m in mapper.mappers:
-                    for mn in m:
-                        paths.extend(get_paths(mn))
-            return paths
-
-        def set_paths(mapper: BaseMapper, paths: list[str]):
-            # Recursively propagate all_paths to this mapper and all descendants
-            mapper.all_paths = paths
-            if isinstance(mapper, Mapper):
-                for m in mapper.mappers:
-                    set_paths(m, paths)
-
-        def set_remove(mapper: BaseMapper, remove: bool):
-            # Recursively propagate remove flag to this mapper and all descendants
-            if mapper.remove is None:
-                mapper.remove = remove
-            if isinstance(mapper, Mapper):
-                for m in mapper.mappers:
-                    set_remove(m, remove)
-
-        # Phase 1: Collect all paths from entire mapper tree
+    @model_validator(mode='after')
+    def set_attributes(self) -> 'Mapper':
+        """Inherit extraction settings and count references to shared source paths."""
+        readers = []
         paths = []
-        for mapper in values.get('mappers', []):
-            for m in mapper:
-                paths.extend(get_paths(m))
 
-        # Phase 2: Propagate collected paths and remove flag to all mappers
-        for mapper in values.get('mappers', []):
-            # Only set paths if not already provided (allow override)
-            if not values.get('all_paths'):
-                set_paths(mapper, paths)
-            # Always propagate remove flag
-            set_remove(mapper, values.get('remove'))
-            for m in mapper:
-                set_remove(m, values.get('remove'))
+        def collect(mapper: BaseMapper, parent: BaseMapper):
+            for key in ('remove', 'debug'):
+                setting = getattr(mapper, key)
+                if key not in mapper.model_fields_set or setting is None:
+                    setting = getattr(parent, key)
+                    # Inherited values stay distinguishable from explicit field settings.
+                    object.__setattr__(mapper, key, setting)
+                    mapper.model_fields_set.discard(key)
+            if mapper.source:
+                if mapper.source.transformer:
+                    collect(mapper.source.transformer, mapper)
+                elif mapper.source.path:
+                    paths.append(mapper.source.path.reduced_path)
+            if isinstance(mapper, Transformer):
+                readers.append(mapper)
+                paths.extend(path.reduced_path for path in mapper.function_args)
+            elif isinstance(mapper, Mapper):
+                for child in mapper.mappers:
+                    collect(child, mapper)
+                for variant in mapper._child_mappers.values():
+                    collect(variant, mapper)
 
-        # Phase 3: Store collected paths on parent Mapper
-        if not values.get('all_paths'):
-            values['all_paths'] = paths
-
-        return values
+        if self.source and self.source.transformer:
+            collect(self.source.transformer, self)
+        for child in self.mappers:
+            collect(child, self)
+        if 'all_paths' in self.model_fields_set and self.all_paths:
+            paths = self.all_paths
+        else:
+            object.__setattr__(self, 'all_paths', paths)
+        for reader in readers:
+            reader.all_paths = paths
+        return self
 
     def get_data(
         self, source_data: dict[str, Any], parser: 'MappingParser', **kwargs
@@ -1854,7 +1827,7 @@ class Mapper(BaseMapper, validate_assignment=True):
 
             return False
 
-        def get_mapper_data(mapper: BaseMapper) -> list[Any]:
+        def get_mapper_data(mapper: BaseMapper, options: dict) -> list[Any]:
             # Start with full source data unless mapper has custom source
             data = source_data
             if mapper.source:
@@ -1864,7 +1837,7 @@ class Mapper(BaseMapper, validate_assignment=True):
                     data = self.__cache.get(mapper.source.transformer.function_name)
                 # Cache miss: extract and transform source data
                 if data is None:
-                    data = mapper.source.get_data(source_data, parser, **kwargs)
+                    data = mapper.source.get_data(source_data, parser, **options)
                     # Populate source transformer cache
                     if mapper.source.transformer and mapper.source.transformer.cache:
                         self.__cache.setdefault(
@@ -1887,7 +1860,7 @@ class Mapper(BaseMapper, validate_assignment=True):
             # Cache miss or no caching: execute mapper on each data element
             if not value:
                 for n, d in enumerate(data if isinstance(data, list) else [data]):
-                    v = mapper.get_data(d, parser, **kwargs)
+                    v = mapper.get_data(d, parser, **options)
                     # Filter by indices if specified (only include matching positions)
                     if indices and n not in indices:
                         continue
@@ -1913,9 +1886,15 @@ class Mapper(BaseMapper, validate_assignment=True):
             return index if isinstance(index, int) else float('inf')
 
         for mapper in self.mappers:
+            options = kwargs.copy()
+            for key in ('remove', 'debug'):
+                override = kwargs.get(key)
+                if isinstance(override, dict):
+                    path = mapper.target.path.path.lstrip('.')
+                    options[key] = override.get(f'.{path}', override.get(path))
             value = []
             for m in mapper:
-                mapper_value = get_mapper_data(m)
+                mapper_value = get_mapper_data(m, options)
                 value.extend(
                     mapper_value if isinstance(mapper_value, list) else [mapper_value]
                 )
@@ -2259,9 +2238,9 @@ class MappingParser(ABC):
         self,
         target: 'MappingParser',
         mapper: 'BaseMapper | None' = None,
-        update_mode: str | None = None,
-        remove: bool = False,
-        debug: bool = False,
+        update_mode: str | dict | None = None,
+        remove: bool | dict | None = None,
+        debug: bool | dict | None = None,
     ) -> None:
         """Transform this parser's data into target parser using a mapper.
 
@@ -2284,6 +2263,10 @@ class MappingParser(ABC):
             remove: Remove source data after extraction (for memory efficiency).
             debug: Re-raise exceptions from transformers instead of returning None.
 
+        For remove and debug, a boolean overrides every field. A nested dictionary
+        overrides individual target paths, e.g. remove={'.section': {'.energy': True}}.
+        Other fields use the nearest mapper setting, defaulting to False.
+
         Example:
             >>> with HDF5Parser(filepath='input.h5') as source:
             ...     with XMLParser(filepath='output.xml') as target:
@@ -2296,7 +2279,16 @@ class MappingParser(ABC):
             self._required_paths = mapper.get_required_paths()
         source_data = self.data
         if mapper.source:
-            source_data = mapper.source.get_data(self.data, self)
+            source_options = {}
+            for key, override in [('remove', remove), ('debug', debug)]:
+                if isinstance(override, bool):
+                    source_options[key] = override
+                elif (
+                    mapper.source.transformer
+                    and getattr(mapper.source.transformer, key) is None
+                ):
+                    source_options[key] = getattr(mapper, key)
+            source_data = mapper.source.get_data(self.data, self, **source_options)
         result = mapper.get_data(source_data, self, remove=remove, debug=debug)
         target.set_data(result, target.data, update_mode=update_mode, mapper=mapper)
         target.from_dict(target.data)
@@ -2598,6 +2590,8 @@ class MetainfoParser(MappingParser):
             >>> # it will find Energy's annotation via all_inheriting_sections
         """
 
+        field_attributes = ['remove', 'debug', 'cache', 'path_parser']
+
         def fill_mapper(
             mapper: dict[str, Any],
             annotation: Any,
@@ -2665,15 +2659,14 @@ class MetainfoParser(MappingParser):
                                 fill_mapper(
                                     section_mapper,
                                     annotation,
-                                    ['remove', 'cache', 'path_parser', 'indices'],
+                                    [*field_attributes, 'indices'],
                                 )
                                 mapper['mappers'].append(section_mapper)
                 if mapper.get('mappers', []):
                     mapper['indices'] = []
+                    # Extraction settings belong to each annotated variant.
                     fill_mapper(
-                        mapper,
-                        annotation,
-                        ['remove', 'cache', 'path_parser', 'update_mode'],
+                        mapper, annotation, ['cache', 'path_parser', 'update_mode']
                     )
                     return mapper
 
@@ -2682,9 +2675,7 @@ class MetainfoParser(MappingParser):
                 return mapper
 
             # Phase 2: Build section-level mapper from annotation
-            fill_mapper(
-                mapper, annotation, ['remove', 'cache', 'path_parser', 'update_mode']
-            )
+            fill_mapper(mapper, annotation, [*field_attributes, 'update_mode'])
             mapper['source'] = annotation.mapper
 
             # Phase 3: Collect quantity mappers (leaf values)
@@ -2706,7 +2697,7 @@ class MetainfoParser(MappingParser):
                     fill_mapper(
                         quantity_mapper,
                         qannotation,
-                        ['remove', 'cache', 'path_parser', 'unit', 'search'],
+                        [*field_attributes, 'unit', 'search'],
                     )
                     mapper['mapper'].append(quantity_mapper)
 
@@ -2737,7 +2728,7 @@ class MetainfoParser(MappingParser):
                         fill_mapper(
                             sub_section_mapper,
                             sannotation,
-                            ['remove', 'cache', 'path_parser', 'indices'],
+                            [*field_attributes, 'indices'],
                         )
                 if sub_section_mapper:
                     sub_section_mapper['target'] = (
