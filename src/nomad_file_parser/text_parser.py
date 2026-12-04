@@ -21,6 +21,7 @@ import io
 import mmap
 import re
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,18 +33,62 @@ from .file_parser import FileParser
 from .logging import StructuredLogger
 
 
-def _compile_bytes_pattern(pattern: Any) -> re.Pattern:
-    if isinstance(pattern, re.Pattern):
-        if isinstance(pattern.pattern, bytes):
-            return pattern
-        return re.compile(pattern.pattern.encode(), pattern.flags ^ re.UNICODE)
-    return re.compile(pattern.encode())
+def _re2_end_anchors(pattern: bytes) -> bytes:
+    """Translate unescaped Python end anchors to RE2's spelling."""
+    translated = bytearray()
+    index = 0
+    while index < len(pattern):
+        if pattern[index] != ord('\\'):
+            translated.append(pattern[index])
+            index += 1
+            continue
+        end = index
+        while end < len(pattern) and pattern[end] == ord('\\'):
+            end += 1
+        if end < len(pattern) and pattern[end] == ord('Z') and (end - index) % 2:
+            translated.extend(pattern[index : end - 1])
+            translated.extend(b'\\z')
+            index = end + 1
+        else:
+            translated.extend(pattern[index:end])
+            index = end
+    return bytes(translated)
+
+
+def _compile_bytes_pattern(pattern: Any, re_module: Any):
+    """Compile a pattern for the byte-oriented parser with the selected engine."""
+    is_re2 = getattr(re_module, '__name__', None) == 're2'
+    if hasattr(pattern, 'pattern'):
+        source = pattern.pattern
+        flags = getattr(pattern, 'flags', 0)
+        if isinstance(source, str):
+            source = source.encode()
+            # Unicode mode is implicit for str patterns and invalid for bytes.
+            flags &= ~re.UNICODE
+        if is_re2:
+            if flags:
+                raise ValueError('google-re2 does not accept compiled Python re flags')
+            source = _re2_end_anchors(source)
+            options = getattr(pattern, 'options', None)
+            return re_module.compile(source, options=options)
+        if flags:
+            return re_module.compile(source, flags)
+        return re_module.compile(source)
+    source = pattern.encode() if isinstance(pattern, str) else pattern
+    if is_re2:
+        return re_module.compile(_re2_end_anchors(source))
+    return re_module.compile(source)
 
 
 def _as_int_array_if_integral(data: np.ndarray) -> np.ndarray:
     if np.all(np.mod(data, 1) == 0):
         return data.astype(int)
     return data
+
+
+def _get_named_group(groups: dict, name: str):
+    """Support engines that expose byte names for byte-pattern captures."""
+    return groups.get(name, groups.get(name.encode()))
 
 
 @dataclass(frozen=True)
@@ -88,7 +133,7 @@ class ParsePattern:
         units = []
         if repeats:
             for res in self.re_pattern.finditer(text):
-                unit = res.groupdict().get('__unit', None)
+                unit = _get_named_group(res.groupdict(), '__unit')
                 values.append(
                     ''.join(
                         [
@@ -102,7 +147,7 @@ class ParsePattern:
         else:
             res = self.re_pattern.search(text)
             if res is not None:
-                unit = res.groupdict().get('__unit', None)
+                unit = _get_named_group(res.groupdict(), '__unit')
                 units.append(unit.decode() if unit is not None else None)
                 values.append(
                     ''.join(
@@ -122,7 +167,7 @@ class Quantity:
     Arguments:
         quantity: string to identify the name or a metainfo quantity to initialize the
             quantity object.
-        re_pattern: pattern to be used by re for matching. Ideally, overlaps among
+        re_pattern: pattern to be used for matching. Ideally, overlaps among
             quantities for a given parser should be avoided.
         sub_parser: instance of TextParser to perform local parsing
             within a matched block
@@ -167,26 +212,11 @@ class Quantity:
         self.dtype = kwargs.get('dtype', self.dtype)
         self.unit = kwargs.get('unit', self.unit)
         self.shape = kwargs.get('shape', self.shape)
-        self._re_pattern: str | re.Pattern = (
-            re_pattern.re_pattern
-            if isinstance(re_pattern, ParsePattern)
-            else '|'.join(re_pattern)
-            if isinstance(re_pattern, list)
-            else re_pattern
-        )
-        if isinstance(re_pattern, str):
-            # reformulate regular expression to capture range
-            match = re.findall(r'_capture:(.+?)(?:__(?:start|end)|\Z)', re_pattern)
-            re_patterns = [m for m in match] if match else [re_pattern]
-        elif isinstance(re_pattern, ParsePattern):
-            re_patterns = [re_pattern.re_pattern]
-        elif isinstance(re_pattern, re.Pattern):
-            re_patterns = [re_pattern]
-        else:
-            re_patterns = re_pattern
-        self.re_patterns = [_compile_bytes_pattern(p) for p in re_patterns]
+        self._re_module = kwargs.get('re_module', re)
+        self.re_pattern = re_pattern
         self.multiline = kwargs.get(
-            'multiline', isinstance(re_pattern, str) and len(re_patterns) == 1
+            'multiline',
+            isinstance(re_pattern, str) and len(self._re_pattern_sources) == 1,
         )
         self.exact_match = kwargs.get('exact_match', not self.multiline)
         self.units_mapping = kwargs.get('units_mapping', {})
@@ -201,22 +231,56 @@ class Quantity:
     @property
     def re_pattern(self):
         """
-        Returns a compiled re pattern.
+        Returns a compiled byte pattern from the selected regular expression module.
         """
-        if isinstance(self._re_pattern, str):
-            re_pattern = self._re_pattern.replace('__unit', f'__unit_{self.name}')
-            self._re_pattern = re.compile(re_pattern.encode())
-        elif isinstance(self._re_pattern, re.Pattern) and isinstance(
-            self._re_pattern.pattern, str
-        ):
-            self._re_pattern = re.compile(
-                self._re_pattern.pattern.encode(), self._re_pattern.flags ^ re.UNICODE
-            )
+        if self._re_pattern is None:
+            pattern = self._pattern_source
+            if isinstance(pattern, str):
+                pattern = pattern.replace('__unit', f'__unit_{self.name}')
+            self._re_pattern = _compile_bytes_pattern(pattern, self._re_module)
         return self._re_pattern
 
     @re_pattern.setter
-    def re_pattern(self, val: str):
-        self._re_pattern = val
+    def re_pattern(self, val: str | list | ParsePattern | re.Pattern):
+        self._pattern_source = (
+            val.re_pattern
+            if isinstance(val, ParsePattern)
+            else '|'.join(val)
+            if isinstance(val, list)
+            else val
+        )
+        if isinstance(val, str):
+            # Reformulate regular expressions that capture a range.
+            captures = re.findall(r'_capture:(.+?)(?:__(?:start|end)|\Z)', val)
+            self._re_pattern_sources = captures if captures else [val]
+        elif isinstance(val, ParsePattern):
+            self._re_pattern_sources = [val.re_pattern]
+        elif hasattr(val, 'pattern'):
+            self._re_pattern_sources = [val]
+        else:
+            self._re_pattern_sources = val
+        self._re_pattern = None
+        self._re_patterns = None
+
+    @property
+    def re_patterns(self):
+        if self._re_patterns is None:
+            self._re_patterns = [
+                _compile_bytes_pattern(p, self._re_module)
+                for p in self._re_pattern_sources
+            ]
+        return self._re_patterns
+
+    @property
+    def re_module(self):
+        """Regular expression module assigned by the owning text parser."""
+        return self._re_module
+
+    @re_module.setter
+    def re_module(self, value: Any):
+        self._re_module = value
+        self._re_pattern = None
+        self._re_patterns = None
 
     def to_data(self, val_raw: str):
         """
@@ -302,14 +366,15 @@ class Quantity:
 
 class TextParser(FileParser):
     """
-    Parser for unstructured text files using the re module. The quantities to be parsed
+    Parser for unstructured text files using a regular expression module. The quantities to be parsed
     are given as a list of Quantity objects which specifies the regular expression. The mmap
     module is used to handle the file.
 
     By default ``findall`` is False, so each requested quantity is matched with
-    ``re.finditer`` / ``re.search``. This is the lazy path used by ``get(key)`` and
-    ``parse(key)``. Set ``findall=True`` to compile all non-sub-parser quantities into
-    one combined ``re.findall`` pass when parsing the whole file. Combined findall does
+    the selected engine's ``finditer`` / ``search``. This is the lazy path used by
+    ``get(key)`` and ``parse(key)``. Set ``findall=True`` to compile all
+    non-sub-parser quantities into one combined ``findall`` pass when parsing
+    the whole file. Combined findall does
     not tolerate overlapping patterns.
 
     Performance: ``findall=False`` is cheapest when only a few keys are read; each extra
@@ -323,13 +388,16 @@ class TextParser(FileParser):
         mainfile: the path to the file to be parsed
         quantities: list of Quantity objects to be parsed.
         logger: optional logger
-        findall: if True will employ re.findall, otherwise re.finditer. Default False.
+        findall: if True will employ the selected engine's findall, otherwise
+            finditer. Default False.
         file_offset: offset in reading the file
         file_length: length of the chunk to be read from the file
         allow_overlap: if True, will match each quantity to the file block
         max_lines: maximum number of lines to cache in a multiline search
         line_parsing: if True will perform line by line matching
         record_spans: if True, record source ranges for visualization while parsing
+        re_module: optional regular expression module used for all quantities;
+            defaults to the standard library ``re`` module.
     """
 
     def __init__(
@@ -341,6 +409,7 @@ class TextParser(FileParser):
     ):
         super().__init__(mainfile, logger=logger, open=kwargs.get('open', None))
         self._quantities: list[Quantity] = quantities
+        self.re_module = kwargs.get('re_module')
         self.findall: bool = kwargs.get('findall', False)
         self.findlazy: bool = kwargs.get('findlazy', None)
         self._file_length: int = kwargs.get('file_length', 0)
@@ -354,6 +423,7 @@ class TextParser(FileParser):
         self.line_parsing = kwargs.get('line_parsing', False)
         if quantities is None:
             self.init_quantities()
+        self._quantities = self._quantities_with_re_module(self._quantities)
         # check quantity patterns are valid
         re_has_group = re.compile(r'\(.+\)')
         for i in range(len(self._quantities) - 1, -1, -1):
@@ -392,6 +462,7 @@ class TextParser(FileParser):
             max_lines=self.max_lines,
             line_parsing=self.line_parsing,
             record_spans=self._record_spans,
+            re_module=self.re_module,
         )
 
     def reset(self):
@@ -404,6 +475,30 @@ class TextParser(FileParser):
         Initializes the quantities list.
         """
         self._quantities = []
+
+    def _quantities_with_re_module(self, quantities: list[Quantity]) -> list[Quantity]:
+        """Configure this parser and its nested templates without changing callers' objects."""
+        configured = []
+        re_module = self.re_module or re
+        for original in quantities:
+            child = original.sub_parser
+            child_module = (child.re_module or re) if child is not None else re_module
+            needs_copy = (
+                self.re_module is not None
+                or original.re_module is not re_module
+                or child_module is not re_module
+            )
+            quantity = copy(original) if needs_copy else original
+            if quantity.re_module is not re_module:
+                quantity.re_module = re_module
+            child = quantity.sub_parser
+            if child is not None and (child.re_module or re) is not re_module:
+                child = child.copy()
+                child.re_module = self.re_module
+                child.quantities = child.quantities
+                quantity.sub_parser = child
+            configured.append(quantity)
+        return configured
 
     @property
     def quantities(self):
@@ -420,7 +515,8 @@ class TextParser(FileParser):
         self._file_handler = None
         self._results = None
         self._parsed_pointers = []
-        self._quantities = val
+        self._re_findall = None
+        self._quantities = self._quantities_with_re_module(val)
 
     @property
     def file_offset(self):
@@ -666,6 +762,13 @@ class TextParser(FileParser):
                 if match is not None:
                     self._record_match(match, quantity.name)
 
+        if any(getattr(q.re_pattern, '_converted_re2', False) for q in quantities):
+            # Converted RE2 patterns need their own match filtering.
+            for quantity in quantities:
+                self._parse_quantity(quantity)
+            return
+
+        re_module = self.re_module or re
         if len(self._results) == 0 and self._re_findall is not None:
             # attempt at optimization
             re_findall_b = self._re_findall
@@ -674,13 +777,13 @@ class TextParser(FileParser):
             if len(quantities) == 1:
                 # necessary to add a dummy variable to make multiple matches
                 re_findall = f'{re_findall}|(__dummy__)'
-            re_findall_b = re.compile(re_findall.encode())
+            re_findall_b = re_module.compile(re_findall.encode())
             if self._re_findall is None:
                 self._re_findall = re_findall_b
 
         # map matches to quantities
         block = self._load_block()
-        matches = re.findall(re_findall_b, block)
+        matches = re_findall_b.findall(block)
         current_index = 0
         for quantity in quantities:
             values = []
@@ -697,8 +800,8 @@ class TextParser(FileParser):
                 if not non_empty_match:
                     continue
                 non_empty_matches.append(non_empty_match)
-            index_unit = quantity.re_pattern.groupindex.get(
-                f'__unit_{quantity.name}', None
+            index_unit = _get_named_group(
+                quantity.re_pattern.groupindex, f'__unit_{quantity.name}'
             )
             for non_empty_match in non_empty_matches:
                 try:
@@ -768,7 +871,7 @@ class TextParser(FileParser):
                 if self._record_spans:
                     self._record_match(res, quantity.name)
                 try:
-                    unit = res.groupdict().get(f'__unit_{quantity.name}', None)
+                    unit = _get_named_group(res.groupdict(), f'__unit_{quantity.name}')
                     units.append(unit.decode() if unit is not None else None)
                     value.append(
                         ' '.join(
@@ -836,14 +939,12 @@ class TextParser(FileParser):
                             n_re = [0]
 
                     if quantity.multiline:
-                        match = re.search(
-                            quantity.re_patterns[n_re[0]], b''.join(lines)
-                        )
+                        match = quantity.re_patterns[n_re[0]].search(b''.join(lines))
                     # faster matching
                     elif quantity.exact_match:
-                        match = re.match(quantity.re_patterns[n_re[0]], line)
+                        match = quantity.re_patterns[n_re[0]].match(line)
                     else:
-                        match = re.search(quantity.re_patterns[n_re[0]], line)
+                        match = quantity.re_patterns[n_re[0]].search(line)
                     if match:
                         lines = []
                         if quantity.sub_parser:
@@ -876,9 +977,10 @@ class TextParser(FileParser):
                             pointers[n_re[0]] = (full_span, captured_spans)
                             values = [g or b'' for g in match.groups()]
                             if values:
-                                unit_index = quantity.re_patterns[
-                                    n_re[0]
-                                ].groupindex.get('__unit')
+                                unit_index = _get_named_group(
+                                    quantity.re_patterns[n_re[0]].groupindex,
+                                    '__unit',
+                                )
                                 if unit_index:
                                     self._units[n_q] = values.pop(
                                         unit_index - 1
