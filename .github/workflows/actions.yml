@@ -20,7 +20,7 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Set up Python 3.11
       uses: actions/setup-python@v5
       with:
@@ -47,7 +47,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Set up Python 3.11
       uses: actions/setup-python@v5
       with:
@@ -67,7 +67,7 @@ jobs:
   build-and-install:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Set up Python 3.11
       uses: actions/setup-python@v5
       with:
@@ -85,7 +85,7 @@ jobs:
   ruff-linting:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: chartboost/ruff-action@v1
         with:
           args: "check ."
@@ -93,7 +93,7 @@ jobs:
   # ruff-formatting:
   #   runs-on: ubuntu-latest
   #   steps:
-  #     - uses: actions/checkout@v4
+  #     - uses: actions/checkout@v7
   #     - uses: chartboost/ruff-action@v1
   #       with:
   #         args: "format . --check"
