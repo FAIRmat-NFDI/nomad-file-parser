@@ -27,7 +27,7 @@ maintainers = [
 license = { file = "LICENSE" }
 dependencies = [
     "h5py>=3.6.0",
-    "jmespath>=0.10.0",
+    "jmespath>=1.0.1,<1.2",
     "jsonpath-ng",
     "lxml>=5.2",
     "numpy>=1.22.4",
