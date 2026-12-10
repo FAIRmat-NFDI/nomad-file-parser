@@ -71,6 +71,43 @@ whitespace-separated captures are converted to numbers where possible. Use
 when the default conversion is not appropriate. Set `repeats=True` for values
 that occur more than once.
 
+### Choose a regular expression engine
+
+`TextParser` uses Python's `re` module by default. Pass an imported module as
+`re_module` to use another engine for every quantity in a parser:
+
+```python
+import regex  # pip install regex
+from nomad_file_parser import Quantity, TextParser
+
+parser = TextParser(
+    mainfile='calculation.out',
+    quantities=[Quantity('energy', r'Energy:\s*([-+\d.]+)')],
+    re_module=regex,
+)
+```
+
+When a parser-level engine is selected, `TextParser` configures parser-owned
+copies of the supplied quantities rather than changing the original `Quantity`
+objects. This lets you reuse the same quantity definitions across parsers with
+different engines without changing each other's regex configuration.
+The module must provide `compile()` and compiled byte patterns with `search()`,
+`match()`, `finditer()`, `findall()`, `pattern`, `groups`, and `groupindex`.
+Match objects must expose `groups()`, `groupdict()`, `span()`, and `string`.
+Modules such as [`regex`](https://github.com/mrabarnett/mrab-regex) and
+[`google-re2`](https://github.com/google/re2/tree/main/python) can fit this
+interface, but their syntax and flags differ. RE2, for example, does not
+support lookarounds or backreferences, and its default UTF-8 mode may not suit
+files containing arbitrary bytes. Install the chosen engine separately;
+it is not a required dependency of `nomad-file-parser`.
+
+For RE2, install `nomad-file-parser[re2]`, then pass `re_module=re2` after
+`import re2`. The parser translates Python's `\Z` end anchor to RE2's `\z`
+when compiling byte patterns. This is a targeted compatibility layer, not a
+general translation of Python regex syntax; unsupported constructs such as
+lookarounds still raise an RE2 compile error. Parser-level selection also
+applies to nested sub-parsers.
+
 ### Matching performance
 
 The default is lazy and usually the right starting point, but the faster option

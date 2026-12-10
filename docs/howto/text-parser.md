@@ -81,15 +81,20 @@ mainfile_parser = TextParser(
 ```
 
 The quantities to be parsed can be specified as a list of `Quantity` objects in `TextParser`.
-Each quantity should have a name and a *regular expression (re)* pattern to match the value.
+Each quantity should have a name and a regular expression pattern to match the value.
 The matched value should be enclosed in a group(s) denoted by `(...)`. In addition, we can
 specify the following arguments:
 
-- `findall (default=True)`: Switches simultaneous matching of all quantities using `re.findall`.
+- `findall (default=False)`: Switches simultaneous matching of all quantities using the selected engine's `findall`.
 In this case, overlap between matches is not tolerated, i.e. two quantities cannot share the same
-block in the file. If this cannot be avoided, set `findall=False` switching to`re.finditer`.
+block in the file. If this cannot be avoided, use the default `findall=False`, which matches each quantity separately.
 This will perform matching one quantity at a time which is slower but with the benefit that
 matching is done independently of other quantities.
+- `re_module (default=re)`: An imported regular expression module used by `TextParser`
+  to compile and match all quantity patterns, for example
+  `TextParser(..., re_module=re2)` after installing
+  `nomad-file-parser[re2]` and importing `re2`. The parser also applies this
+  choice to nested text parsers.
 - `repeats (default=False)`: Switches finding multiple matches for a quantity. By default,
 only the first match is returned.
 - `str_operation (default=None)`: An external function to be applied on the matched value
