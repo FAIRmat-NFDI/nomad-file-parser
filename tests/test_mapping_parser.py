@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from nomad.datamodel import ArchiveSection
 from nomad.datamodel.metainfo.annotations import Mapper as MapperAnnotation
-from nomad.metainfo import Quantity, SubSection
+from nomad.metainfo import MSection, Quantity, SectionProxy, SubSection
 
 from nomad_file_parser.logging import StructuredLoggerAdapter
 from nomad_file_parser.mapping_parser import (
@@ -1042,3 +1042,136 @@ class TestPolymorphicSubsectionResolution:
                 assert PolyRoot.settings.more.get('mapper_m_def') == slot_before
         finally:
             PolyRoot.settings.more.pop('mapper_m_def', None)
+
+
+class CycleDirectNode(MSection):
+    name = Quantity(type=str)
+    children = SubSection(sub_section=SectionProxy('CycleDirectNode'), repeats=True)
+
+
+class CycleDirectRoot(MSection):
+    nodes = SubSection(sub_section=CycleDirectNode, repeats=True)
+
+
+class CycleEdgeNode(MSection):
+    name = Quantity(type=str)
+    edges = SubSection(sub_section=SectionProxy('CycleEdge'), repeats=True)
+
+
+class CycleEdge(MSection):
+    count = Quantity(type=int)
+    nested = SubSection(sub_section=CycleEdgeNode)
+
+
+class CycleEdgeRoot(MSection):
+    nodes = SubSection(sub_section=CycleEdgeNode, repeats=True)
+
+
+class CycleHopA(MSection):
+    name = Quantity(type=str)
+    to_b = SubSection(sub_section=SectionProxy('CycleHopB'))
+
+
+class CycleHopB(MSection):
+    to_c = SubSection(sub_section=SectionProxy('CycleHopC'))
+
+
+class CycleHopC(MSection):
+    to_a = SubSection(sub_section=CycleHopA)
+
+
+class CycleHopRoot(MSection):
+    nodes = SubSection(sub_section=CycleHopA, repeats=True)
+
+
+class CycleBareEdgeNode(MSection):
+    name = Quantity(type=str)
+    edges = SubSection(sub_section=SectionProxy('CycleBareEdge'), repeats=True)
+
+
+class CycleBareEdge(MSection):
+    count = Quantity(type=int)
+    nested = SubSection(sub_section=CycleBareEdgeNode)
+
+
+class CycleBareEdgeRoot(MSection):
+    nodes = SubSection(sub_section=CycleBareEdgeNode, repeats=True)
+
+
+class CycleSharedLeaf(MSection):
+    name = Quantity(type=str)
+
+
+class CycleSharedRoot(MSection):
+    a = SubSection(sub_section=CycleSharedLeaf)
+    b = SubSection(sub_section=CycleSharedLeaf)
+
+
+def _annotate_cycle_schemas() -> None:
+    roots = [
+        CycleDirectRoot,
+        CycleEdgeRoot,
+        CycleHopRoot,
+        CycleBareEdgeRoot,
+        CycleSharedRoot,
+    ]
+    for root in roots:
+        root.m_def.m_annotations[MAPPING_ANNOTATION_KEY] = dict(
+            cycle=MapperAnnotation(mapper='@')
+        )
+    definitions = [
+        *[CycleDirectRoot.nodes, CycleDirectNode.name, CycleDirectNode.children],
+        *[CycleEdgeRoot.nodes, CycleEdgeNode.name, CycleEdgeNode.edges],
+        *[CycleEdge.count, CycleEdge.nested],
+        *[CycleHopRoot.nodes, CycleHopA.name, CycleHopA.to_b, CycleHopB.to_c],
+        CycleHopC.to_a,
+        *[CycleBareEdgeRoot.nodes, CycleBareEdgeNode.name, CycleBareEdgeNode.edges],
+        CycleBareEdge.count,  # `CycleBareEdge.nested` stays unannotated
+        *[CycleSharedRoot.a, CycleSharedRoot.b, CycleSharedLeaf.name],
+    ]
+    for definition in definitions:
+        definition.m_annotations[MAPPING_ANNOTATION_KEY] = dict(
+            cycle=MapperAnnotation(mapper=f'.{definition.name}')
+        )
+
+
+_annotate_cycle_schemas()
+
+
+def node_levels(mapper: BaseMapper, level: int = 0) -> list[int]:
+    """Return the nesting levels at which a `name` quantity is mapped.
+
+    A level counts the sub-sections passed on the way that lead into a node
+    section (`nodes`, `children`, `nested`, `to_a`).
+    """
+    levels = set()
+    for sub_mapper in getattr(mapper, 'mappers', None) or []:
+        # a section mapper cut off at the depth limit carries no target
+        target = sub_mapper.target.path.path if sub_mapper.target else ''
+        target = target.lstrip('.')
+        if target == 'name':
+            levels.add(level)
+        is_node_edge = target in ('nodes', 'children', 'nested', 'to_a')
+        levels.update(node_levels(sub_mapper, level + is_node_edge))
+    return sorted(levels)
+
+
+@pytest.mark.parametrize(
+    'root, max_level, expected_levels',
+    [
+        pytest.param(CycleDirectRoot, None, [1, 2, 3], id='direct-self-reference'),
+        pytest.param(CycleEdgeRoot, None, [1, 2, 3], id='cycle-through-edge'),
+        pytest.param(CycleHopRoot, None, [1, 2, 3], id='three-hop-cycle'),
+        pytest.param(CycleEdgeRoot, 1, [1], id='edge-cap-one'),
+        pytest.param(CycleBareEdgeRoot, None, [1], id='cycle-edge-unannotated'),
+    ],
+)
+def test_build_mapper_bounds_cycles(root, max_level, expected_levels):
+    parser = MetainfoParser(data_object=root(), annotation_key='cycle')
+    assert node_levels(parser.build_mapper(max_level=max_level)) == expected_levels
+
+
+def test_build_mapper_maps_shared_section_in_every_branch():
+    parser = MetainfoParser(data_object=CycleSharedRoot(), annotation_key='cycle')
+    targets = [mapper.target.path.path for mapper in parser.build_mapper().mappers]
+    assert sorted(targets) == ['a', 'b']

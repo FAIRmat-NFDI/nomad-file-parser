@@ -2631,9 +2631,11 @@ class MetainfoParser(MappingParser):
         Args:
             max_level: Maximum depth for **self-referential** sections (defaults to
                       self.max_nested_level=3). Prevents infinite recursion when a section
-                      references itself (e.g., Section.parent: Section). The level counter
-                      only increments for circular references; non-circular sub-sections
-                      are traversed without depth limit.
+                      references itself, directly (e.g., Section.parent: Section) or through
+                      other sections (e.g., Node -> Edge -> Node). The level of a
+                      sub-section counts how often its definition already occurs on the
+                      path from the root; non-circular sub-sections are traversed without
+                      depth limit.
 
         Returns:
             BaseMapper: MetainfoMapper tree with source paths from annotations
@@ -2660,10 +2662,13 @@ class MetainfoParser(MappingParser):
                     mapper.setdefault(key, value)
 
         def build_section_mapper(
-            section: Any, level: int = 0, m_def: str | None = None
+            section: Any,
+            level: int = 0,
+            m_def: str | None = None,
+            ancestors: tuple[Any, ...] = (),
         ) -> dict[str, Any]:
             mapper: dict[str, Any] = {}
-            # Stop recursion for self-referential sections (e.g., Section.parent: Section)
+            # Stop recursion for self-referential sections, direct or through other sections
             if level >= (max_level or self.max_nested_level):
                 return mapper
 
@@ -2709,7 +2714,10 @@ class MetainfoParser(MappingParser):
                         elif m_def is None:
                             # we add all annotated inheriting sections as mappers
                             section_mapper = build_section_mapper(
-                                section, level=level, m_def=section_name
+                                section,
+                                level=level,
+                                m_def=section_name,
+                                ancestors=ancestors,
                             )
                             if section_mapper:
                                 mapper.setdefault('mappers', [])
@@ -2762,18 +2770,18 @@ class MetainfoParser(MappingParser):
                     mapper['mapper'].append(quantity_mapper)
 
             # Phase 4: Recursively collect sub-section mappers
-            # Build list of IDs to detect self-references (circular dependencies)
-            all_ids = [section_def.definition_id]
-            all_ids.extend([s.definition_id for s in section_def.all_base_sections])
+            # Definitions on the path from the root, to detect cycles of any length
+            path = (*ancestors, section_def.m_resolved())
             for name, sub_section in section_def.all_sub_sections.items():
-                # avoid recursion
-                # if sub_section.sub_section.definition_id in all_ids:
-                #     continue
-                # Check if this is a self-reference (e.g., Section.parent: Section)
-                nested = sub_section.sub_section.definition_id in all_ids
-                # Increment level only for self-references; non-circular sub-sections traverse freely
+                # Level = occurrences of the sub-section's definition (or of a section
+                # inheriting from it) on the path; non-circular sub-sections stay at 0
+                child_def = sub_section.sub_section.m_resolved()
+                sub_level = sum(
+                    child_def is ancestor or child_def in ancestor.all_base_sections
+                    for ancestor in path
+                )
                 sub_section_mapper = build_section_mapper(
-                    sub_section, level + (1 if nested else 0)
+                    sub_section, sub_level, ancestors=path
                 )
                 # Only add if mapper has content (sub-section was annotated)
                 if sub_section_mapper and sub_section_mapper.get('mapper'):
