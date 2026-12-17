@@ -3186,7 +3186,6 @@ class TextParser(MappingParser):
 
 
 if __name__ == '__main__':
-    from nomad_file_parser.mapping_parser import MetainfoParser
     from tests.test_mapping_parser import (
         BSection,
         ExampleHDF5Parser,
